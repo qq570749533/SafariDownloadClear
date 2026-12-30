@@ -1,0 +1,30 @@
+name: Build SafariDownloadClear
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15-intel
+    permissions:
+      contents: read
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get iPhoneOS SDK
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/theos/sdks sdks
+          cd sdks && git sparse-checkout set iPhoneOS16.5.sdk
+      - name: Build deb
+        run: |
+          set -o pipefail
+          bash -x build.sh "$PWD/sdks/iPhoneOS16.5.sdk" 2>&1 | tee build.log
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: build.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SafariDownloadClear-deb
+          path: com.safaridownloadclear_*.deb
