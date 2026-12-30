@@ -3,7 +3,8 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// Safari 下载清除 1.1
+// Safari 下载清除 1.2
+// 修复3: 清除删整个下载文件夹且不重建;解析书签/真实路径,文件协调器整删
 // 修复1: tableView:commitEditingStyle:forRowAtIndexPath: 参数顺序(tableView在前,style在后),1.0写反闪退
 // 修复2: 清除按钮不依赖猜测的私有方法名,viewWillAppear时接管右上角按钮;删文件放后台不卡界面
 
@@ -19,17 +20,121 @@ static void SDCDeleteURL(NSURL *url) {
     if (scoped) [url stopAccessingSecurityScopedResource];
 }
 
+static BOOL SDCIsSafeFolder(NSURL *folder) {
+    if (!folder || !folder.isFileURL) return NO;
+    NSString *path = folder.path.stringByStandardizingPath;
+    if (path.pathComponents.count < 5) return NO;
+    for (NSString *root in @[@"/", @"/var/mobile", @"/var/mobile/Documents",
+                             @"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs",
+                             NSHomeDirectory(),
+                             [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]])
+        if ([path isEqualToString:root.stringByStandardizingPath]) return NO;
+    return YES;
+}
+
+static void SDCCoordinatedDelete(NSURL *url) {
+    if (!url) return;
+    BOOL scoped = [url startAccessingSecurityScopedResource];
+    NSError *err = nil;
+    NSFileCoordinator *coord = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
+    [coord coordinateWritingItemAtURL:url options:NSFileCoordinatorWritingForDeleting
+                                error:&err byAccessor:^(NSURL *newURL) {
+        [[NSFileManager defaultManager] removeItemAtURL:newURL error:nil];
+    }];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:url.path])
+        [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+    if (scoped) [url stopAccessingSecurityScopedResource];
+}
+
+// 删整个文件夹,不重建(1.1删完重建空文件夹,看起来没删)
 static void SDCDeleteFolder(NSURL *folder) {
-    if (!folder || !folder.isFileURL) return;
+    if (!SDCIsSafeFolder(folder)) return;
     NSFileManager *fm = [NSFileManager defaultManager];
     BOOL isDir = NO;
     if (![fm fileExistsAtPath:folder.path isDirectory:&isDir] || !isDir) return;
     BOOL scoped = [folder startAccessingSecurityScopedResource];
     for (NSString *name in [fm contentsOfDirectoryAtPath:folder.path error:nil] ?: @[])
-        SDCDeleteURL([folder URLByAppendingPathComponent:name]);
-    [fm removeItemAtURL:folder error:nil];
-    [fm createDirectoryAtURL:folder withIntermediateDirectories:YES attributes:nil error:nil];
+        SDCCoordinatedDelete([folder URLByAppendingPathComponent:name]);
     if (scoped) [folder stopAccessingSecurityScopedResource];
+    SDCCoordinatedDelete(folder);
+    // 文件提供方可能立刻重建空文件夹,稍后若仍是空的再删一次
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        BOOL dir = NO;
+        if ([fm fileExistsAtPath:folder.path isDirectory:&dir] && dir &&
+            !([fm contentsOfDirectoryAtPath:folder.path error:nil].count))
+            SDCCoordinatedDelete(folder);
+    });
+}
+
+static NSURL *SDCResolveBookmark(NSData *data) {
+    if (![data isKindOfClass:[NSData class]] || !data.length) return nil;
+    BOOL stale = NO; NSError *err = nil;
+    NSURL *url = [NSURL URLByResolvingBookmarkData:data
+                                           options:NSURLBookmarkResolutionWithoutUI
+                                     relativeToURL:nil bookmarkDataIsStale:&stale error:&err];
+    return (url && url.isFileURL) ? url : nil;
+}
+
+// 递归收集书签/路径指向的文件夹(偏好设置与Downloads.plist里存着真实下载位置)
+static void SDCCollectFolders(id obj, NSMutableSet<NSURL *> *out, int depth) {
+    if (!obj || depth > 6) return;
+    if ([obj isKindOfClass:[NSData class]]) {
+        NSURL *url = SDCResolveBookmark(obj);
+        if (url) {
+            BOOL isDir = NO;
+            if ([[NSFileManager defaultManager] fileExistsAtPath:url.path isDirectory:&isDir] && isDir)
+                [out addObject:url];
+            else if (url.pathExtension.length)
+                [out addObject:url.URLByDeletingLastPathComponent];
+        }
+    } else if ([obj isKindOfClass:[NSDictionary class]]) {
+        for (id v in [(NSDictionary *)obj allValues]) SDCCollectFolders(v, out, depth + 1);
+    } else if ([obj isKindOfClass:[NSArray class]]) {
+        for (id v in (NSArray *)obj) SDCCollectFolders(v, out, depth + 1);
+    } else if ([obj isKindOfClass:[NSString class]]) {
+        NSString *str = obj;
+        if ([str hasPrefix:@"/"] && [str.lowercaseString containsString:@"download"]) {
+            BOOL isDir = NO;
+            if ([[NSFileManager defaultManager] fileExistsAtPath:str isDirectory:&isDir])
+                [out addObject:[NSURL fileURLWithPath:isDir ? str : str.stringByDeletingLastPathComponent]];
+        }
+    }
+}
+
+static NSSet<NSURL *> *SDCRealDownloadFolders(void) {
+    NSMutableSet<NSURL *> *out = [NSMutableSet set];
+    @try {
+        // Safari偏好里的下载位置书签(自定义位置也在这)
+        NSDictionary *prefs = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
+        for (NSString *key in prefs)
+            if ([key.lowercaseString containsString:@"download"])
+                SDCCollectFolders(prefs[key], out, 0);
+        // Downloads.plist里的BookmarkData/Path
+        for (NSString *rel in @[@"Library/Safari/Downloads/Downloads.plist",
+                                @"Library/Safari/Downloads.plist"]) {
+            NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:rel];
+            id plist = [NSDictionary dictionaryWithContentsOfFile:path]
+                    ?: [NSArray arrayWithContentsOfFile:path];
+            if (plist) SDCCollectFolders(plist, out, 0);
+        }
+        // 默认位置:iCloud下载文件夹
+        [out addObject:[NSURL fileURLWithPath:
+            @"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Downloads"]];
+        // 本机下载文件夹在FileProvider本地存储的AppGroup容器里(1.1写死的Documents/Downloads是错的)
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *groups = @"/var/mobile/Containers/Shared/AppGroup";
+        for (NSString *uuid in [fm contentsOfDirectoryAtPath:groups error:nil] ?: @[]) {
+            for (NSString *rel in @[@"File Provider Storage/Downloads", @"Downloads"]) {
+                NSString *path = [[groups stringByAppendingPathComponent:uuid]
+                                  stringByAppendingPathComponent:rel];
+                BOOL isDir = NO;
+                if ([fm fileExistsAtPath:path isDirectory:&isDir] && isDir)
+                    [out addObject:[NSURL fileURLWithPath:path]];
+            }
+        }
+    } @catch (__unused NSException *e) {}
+    return out;
 }
 
 static NSURL *SDCDownloadFileURL(id download) {
@@ -82,20 +187,20 @@ static NSArray *SDCDownloads(id vc) {
 
 static void SDCClearAll(id vc) {
     NSArray *downloads = SDCDownloads(vc);
+    // 原生清除会清列表,文件夹必须同步先抓
+    NSMutableSet<NSURL *> *folders = [NSMutableSet setWithSet:SDCRealDownloadFolders()];
+    for (id download in downloads) {
+        NSURL *url = SDCDownloadFileURL(download);
+        if (url) [folders addObject:url.URLByDeletingLastPathComponent];
+        for (NSString *name in @[@"bookmarkData", @"destinationBookmarkData", @"fileBookmarkData"]) {
+            NSURL *resolved = SDCResolveBookmark(SDCCall(download, NSSelectorFromString(name)));
+            if (resolved) [folders addObject:resolved.URLByDeletingLastPathComponent];
+        }
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @try {
-            NSMutableSet<NSURL *> *folders = [NSMutableSet set];
-            for (id download in downloads) {
-                NSURL *url = SDCDownloadFileURL(download);
-                if (url) [folders addObject:url.URLByDeletingLastPathComponent];
-                SDCDeleteDownloadFile(download);
-            }
+            for (id download in downloads) SDCDeleteDownloadFile(download);
             for (NSURL *folder in folders) SDCDeleteFolder(folder);
-            for (NSString *path in @[
-                @"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Downloads",
-                @"/var/mobile/Documents/Downloads",
-                [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/Downloads"],
-            ]) SDCDeleteFolder([NSURL fileURLWithPath:path]);
         } @catch (__unused NSException *e) {}
     });
 }

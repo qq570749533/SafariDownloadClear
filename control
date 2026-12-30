@@ -1,6 +1,6 @@
 Package: com.safaridownloadclear
 Name: Safari下载清除
-Version: 1.1
+Version: 1.2
 Architecture: iphoneos-arm64e
 Description: Safari下载点清除删整个下载文件夹，左滑删除删对应文件
 Maintainer: qq570749533
