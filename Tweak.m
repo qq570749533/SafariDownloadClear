@@ -3,7 +3,11 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// Safari 下载清除 1.3
+// Safari 下载清除 1.4
+// 修复5(1.3仍没删掉文件夹): Safari安全作用域书签只授权下载文件夹内部,
+//   删文件夹本身需要父目录(CloudDocs根/FileProvider存储)写权限,Safari沙盒没有,
+//   所以文件能删、空文件夹删不掉。1.4同dylib注入SpringBoard,Safari点清除发
+//   Darwin通知,SpringBoard侧(可访问mobile目录)删整个下载文件夹并多轮重试。
 // 修复4(1.2清除没删掉文件夹): 原生清除与删文件夹竞态,原生清完会把下载文件夹重建回来,
 //   1.2只在1秒后重试一次且文件夹里有残留文件就不删, plain路径删失败还静默吞错。
 //   1.3: 先抓列表/文件夹 -> 先执行原生清除 -> 延迟删文件和整个文件夹 ->
@@ -270,6 +274,10 @@ static void SDCPerformClear(NSDictionary *capture) {
             for (id download in downloads) SDCDeleteDownloadFile(download);
             for (NSURL *folder in folders) SDCDeleteFolder(folder);
             SDCScheduleFolderRetries(folders);
+            // 删文件夹本身需父目录权限,Safari沙盒没有,通知SpringBoard侧删
+            CFNotificationCenterPostNotification(
+                CFNotificationCenterGetDarwinNotifyCenter(),
+                CFSTR("com.safaridownloadclear.clearFolders"), NULL, NULL, YES);
         } @catch (NSException *e) {
             NSLog(@"[SDC] perform clear exception: %@", e);
         }
@@ -334,8 +342,52 @@ static void hook_commit(id self, SEL _cmd, id tableView, long long style, id ind
     if (orig_commit) orig_commit(self, _cmd, tableView, style, indexPath);
 }
 
+// SpringBoard侧:收到通知后删整个下载文件夹(此处有mobile目录访问权)
+static void SDCSpringBoardClearFolders(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @try {
+            NSSet<NSURL *> *folders = SDCRealDownloadFolders();
+            NSLog(@"[SDC] springboard delete folders: %@", folders);
+            for (NSURL *folder in folders) SDCDeleteFolder(folder);
+            SDCScheduleFolderRetries(folders);
+            // 文件夹被FileProvider重建时再补删两轮
+            for (NSNumber *delay in @[@15.0, @30.0]) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
+                               dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    for (NSURL *folder in folders) {
+                        BOOL isDir = NO;
+                        if (![fm fileExistsAtPath:folder.path isDirectory:&isDir] || !isDir) continue;
+                        NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:folder.path error:nil];
+                        BOOL onlyJunk = YES;
+                        for (NSString *name in names ?: @[])
+                            if (!SDCIsJunkName(name)) { onlyJunk = NO; break; }
+                        if (onlyJunk) SDCDeleteFolder(folder);
+                    }
+                });
+            }
+        } @catch (NSException *e) {
+            NSLog(@"[SDC] springboard clear exception: %@", e);
+        }
+    });
+}
+
+static void SDCDarwinCallback(CFNotificationCenterRef center, void *observer,
+                              CFNotificationName name, const void *object,
+                              CFDictionaryRef userInfo) {
+    SDCSpringBoardClearFolders();
+}
+
 __attribute__((constructor)) static void SDCInit(void) {
     @autoreleasepool {
+        NSString *bundleID = [NSBundle mainBundle].bundleIdentifier;
+        if ([bundleID isEqualToString:@"com.apple.springboard"]) {
+            CFNotificationCenterAddObserver(
+                CFNotificationCenterGetDarwinNotifyCenter(), NULL, SDCDarwinCallback,
+                CFSTR("com.safaridownloadclear.clearFolders"), NULL,
+                CFNotificationSuspensionBehaviorDeliverImmediately);
+            return;
+        }
         Class cls = NSClassFromString(@"DownloadsViewController");
         if (!cls) return;
         class_addMethod(cls, @selector(sdc_clearTapped:), (IMP)SDCClearTapped, "v@:@");
