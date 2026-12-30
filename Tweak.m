@@ -3,210 +3,33 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-// Safari 下载清除 1.4
-// 修复5(1.3仍没删掉文件夹): Safari安全作用域书签只授权下载文件夹内部,
-//   删文件夹本身需要父目录(CloudDocs根/FileProvider存储)写权限,Safari沙盒没有,
-//   所以文件能删、空文件夹删不掉。1.4同dylib注入SpringBoard,Safari点清除发
-//   Darwin通知,SpringBoard侧(可访问mobile目录)删整个下载文件夹并多轮重试。
-// 修复4(1.2清除没删掉文件夹): 原生清除与删文件夹竞态,原生清完会把下载文件夹重建回来,
-//   1.2只在1秒后重试一次且文件夹里有残留文件就不删, plain路径删失败还静默吞错。
-//   1.3: 先抓列表/文件夹 -> 先执行原生清除 -> 延迟删文件和整个文件夹 ->
-//   2/5/10秒多轮重试(空或只剩垃圾文件都删),安全作用域全程持有,删失败打日志。
-// 修复3: 清除删整个下载文件夹且不重建;解析书签/真实路径,文件协调器整删
-// 修复1: tableView:commitEditingStyle:forRowAtIndexPath: 参数顺序(tableView在前,style在后),1.0写反闪退
-// 修复2: 清除按钮不依赖猜测的私有方法名,viewWillAppear时接管右上角按钮;删文件放后台不卡界面
+// Safari 下载清除 1.5
+// 左滑删除:删对应下载文件。点清除:删全部下载文件 + 原生清除列表。
+// (1.2-1.4 删整个下载文件夹的尝试已去除:iCloud 文件夹本身删不掉,用户定版就这样)
 
 static id SDCCall(id obj, SEL sel) {
     if (!obj || ![obj respondsToSelector:sel]) return nil;
     return ((id (*)(id, SEL))objc_msgSend)(obj, sel);
 }
 
-static void SDCDeleteURL(NSURL *url) {
-    if (!url || !url.isFileURL) return;
-    BOOL scoped = [url startAccessingSecurityScopedResource];
-    NSError *err = nil;
-    [[NSFileManager defaultManager] removeItemAtURL:url error:&err];
-    if (err) NSLog(@"[SDC] delete file %@ failed: %@", url.path, err);
-    if (scoped) [url stopAccessingSecurityScopedResource];
-}
-
-static BOOL SDCIsSafeFolder(NSURL *folder) {
-    if (!folder || !folder.isFileURL) return NO;
-    NSString *path = folder.path.stringByStandardizingPath;
-    NSString *last = path.lastPathComponent.lowercaseString;
-    BOOL namedDownloads = [last isEqualToString:@"downloads"] || [last isEqualToString:@"下载"];
-    if (path.pathComponents.count < (namedDownloads ? 4 : 5)) return NO;
-    for (NSString *root in @[@"/", @"/var/mobile", @"/var/mobile/Documents",
-                             @"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs",
-                             NSHomeDirectory(),
-                             [NSHomeDirectory() stringByAppendingPathComponent:@"Documents"]])
-        if ([path isEqualToString:root.stringByStandardizingPath]) return NO;
-    return YES;
-}
-
-static BOOL SDCCoordinatedDelete(NSURL *url) {
-    if (!url) return NO;
-    NSFileManager *fm = [NSFileManager defaultManager];
-    if (![fm fileExistsAtPath:url.path]) return YES;
-    BOOL scoped = [url startAccessingSecurityScopedResource];
-    NSError *err = nil;
-    NSFileCoordinator *coord = [[NSFileCoordinator alloc] initWithFilePresenter:nil];
-    [coord coordinateWritingItemAtURL:url options:NSFileCoordinatorWritingForDeleting
-                                error:&err byAccessor:^(NSURL *newURL) {
-        NSError *rmErr = nil;
-        [fm removeItemAtURL:newURL error:&rmErr];
-        if (rmErr) NSLog(@"[SDC] coordinated remove %@ failed: %@", newURL.path, rmErr);
-    }];
-    if (err) NSLog(@"[SDC] coordinate delete %@ failed: %@", url.path, err);
-    if ([fm fileExistsAtPath:url.path]) {
-        NSError *rmErr = nil;
-        [fm removeItemAtURL:url error:&rmErr];
-        if (rmErr) NSLog(@"[SDC] direct remove %@ failed: %@", url.path, rmErr);
-    }
-    if ([fm fileExistsAtPath:url.path]) {
-        // iCloud/FileProvider文件夹有时只能移入废纸篓才从文件App消失
-        NSError *trashErr = nil;
-        [fm trashItemAtURL:url resultingItemURL:nil error:&trashErr];
-        if (trashErr) NSLog(@"[SDC] trash %@ failed: %@", url.path, trashErr);
-    }
-    BOOL gone = ![fm fileExistsAtPath:url.path];
-    NSLog(@"[SDC] delete %@ -> %@", url.path, gone ? @"gone" : @"STILL EXISTS");
-    if (scoped) [url stopAccessingSecurityScopedResource];
-    return gone;
-}
-
-static BOOL SDCIsJunkName(NSString *name) {
-    NSString *lower = name.lowercaseString;
-    return [lower isEqualToString:@".ds_store"] || [lower isEqualToString:@".localized"] ||
-           [lower isEqualToString:@"downloads.plist"] || [lower hasSuffix:@".icloud"];
-}
-
-// 删整个文件夹,不重建。安全作用域全程持有到文件夹本身删完。
-static BOOL SDCDeleteFolder(NSURL *folder) {
-    if (!SDCIsSafeFolder(folder)) {
-        NSLog(@"[SDC] skip unsafe folder %@", folder.path);
-        return NO;
-    }
-    NSFileManager *fm = [NSFileManager defaultManager];
-    BOOL isDir = NO;
-    if (![fm fileExistsAtPath:folder.path isDirectory:&isDir]) return YES;
-    if (!isDir) return SDCCoordinatedDelete(folder);
-    BOOL scoped = [folder startAccessingSecurityScopedResource];
-    for (NSString *name in [fm contentsOfDirectoryAtPath:folder.path error:nil] ?: @[])
-        SDCCoordinatedDelete([folder URLByAppendingPathComponent:name]);
-    BOOL gone = SDCCoordinatedDelete(folder);
-    if (scoped) [folder stopAccessingSecurityScopedResource];
-    return gone;
-}
-
-// 原生清除/FileProvider会把空下载文件夹重建回来,多轮重试:空或只剩垃圾文件都整删
-static void SDCScheduleFolderRetries(NSSet<NSURL *> *folders) {
-    for (NSNumber *delay in @[@2.0, @5.0, @10.0]) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                       dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSFileManager *fm = [NSFileManager defaultManager];
-            for (NSURL *folder in folders) {
-                BOOL isDir = NO;
-                if (![fm fileExistsAtPath:folder.path isDirectory:&isDir] || !isDir) continue;
-                NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:folder.path error:nil];
-                BOOL onlyJunk = YES;
-                for (NSString *name in names ?: @[])
-                    if (!SDCIsJunkName(name)) { onlyJunk = NO; break; }
-                if (onlyJunk) {
-                    NSLog(@"[SDC] retry delete recreated folder %@", folder.path);
-                    SDCDeleteFolder(folder);
-                }
-            }
-        });
-    }
-}
-
-static NSURL *SDCResolveBookmark(NSData *data) {
-    if (![data isKindOfClass:[NSData class]] || !data.length) return nil;
-    BOOL stale = NO; NSError *err = nil;
-    NSURL *url = [NSURL URLByResolvingBookmarkData:data
-                                           options:NSURLBookmarkResolutionWithoutUI
-                                     relativeToURL:nil bookmarkDataIsStale:&stale error:&err];
-    return (url && url.isFileURL) ? url : nil;
-}
-
-// 递归收集书签/路径指向的文件夹(偏好设置与Downloads.plist里存着真实下载位置)
-static void SDCCollectFolders(id obj, NSMutableSet<NSURL *> *out, int depth) {
-    if (!obj || depth > 6) return;
-    if ([obj isKindOfClass:[NSData class]]) {
-        NSURL *url = SDCResolveBookmark(obj);
-        if (url) {
-            BOOL isDir = NO;
-            if ([[NSFileManager defaultManager] fileExistsAtPath:url.path isDirectory:&isDir] && isDir)
-                [out addObject:url];
-            else if (url.pathExtension.length)
-                [out addObject:url.URLByDeletingLastPathComponent];
-        }
-    } else if ([obj isKindOfClass:[NSDictionary class]]) {
-        for (id v in [(NSDictionary *)obj allValues]) SDCCollectFolders(v, out, depth + 1);
-    } else if ([obj isKindOfClass:[NSArray class]]) {
-        for (id v in (NSArray *)obj) SDCCollectFolders(v, out, depth + 1);
-    } else if ([obj isKindOfClass:[NSString class]]) {
-        NSString *str = obj;
-        if ([str hasPrefix:@"/"] && [str.lowercaseString containsString:@"download"]) {
-            BOOL isDir = NO;
-            if ([[NSFileManager defaultManager] fileExistsAtPath:str isDirectory:&isDir])
-                [out addObject:[NSURL fileURLWithPath:isDir ? str : str.stringByDeletingLastPathComponent]];
-        }
-    }
-}
-
-static NSSet<NSURL *> *SDCRealDownloadFolders(void) {
-    NSMutableSet<NSURL *> *out = [NSMutableSet set];
-    @try {
-        // Safari偏好里的下载位置书签(自定义位置也在这);书签解析出的URL带安全作用域
-        NSDictionary *prefs = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
-        for (NSString *key in prefs) {
-            if ([key.lowercaseString containsString:@"download"])
-                SDCCollectFolders(prefs[key], out, 0);
-            else if ([prefs[key] isKindOfClass:[NSData class]]) {
-                NSURL *url = SDCResolveBookmark(prefs[key]);
-                NSString *last = url.path.lastPathComponent.lowercaseString;
-                if ([last isEqualToString:@"downloads"] || [last isEqualToString:@"下载"])
-                    [out addObject:url];
-            }
-        }
-        // Downloads.plist里的BookmarkData/Path
-        for (NSString *rel in @[@"Library/Safari/Downloads/Downloads.plist",
-                                @"Library/Safari/Downloads.plist"]) {
-            NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:rel];
-            id plist = [NSDictionary dictionaryWithContentsOfFile:path]
-                    ?: [NSArray arrayWithContentsOfFile:path];
-            if (plist) SDCCollectFolders(plist, out, 0);
-        }
-        // 默认位置:iCloud下载文件夹( ubiquity容器URL + 写死路径都试 )
-        NSURL *ubiquity = [[NSFileManager defaultManager] URLForUbiquityContainerIdentifier:nil];
-        if (ubiquity) [out addObject:[ubiquity URLByAppendingPathComponent:@"Downloads"]];
-        [out addObject:[NSURL fileURLWithPath:
-            @"/var/mobile/Library/Mobile Documents/com~apple~CloudDocs/Downloads"]];
-        // 本机下载文件夹在FileProvider本地存储的AppGroup容器里
-        NSFileManager *fm = [NSFileManager defaultManager];
-        NSString *groups = @"/var/mobile/Containers/Shared/AppGroup";
-        for (NSString *uuid in [fm contentsOfDirectoryAtPath:groups error:nil] ?: @[]) {
-            for (NSString *rel in @[@"File Provider Storage/Downloads", @"Downloads"]) {
-                NSString *path = [[groups stringByAppendingPathComponent:uuid]
-                                  stringByAppendingPathComponent:rel];
-                BOOL isDir = NO;
-                if ([fm fileExistsAtPath:path isDirectory:&isDir] && isDir)
-                    [out addObject:[NSURL fileURLWithPath:path]];
-            }
-        }
-    } @catch (__unused NSException *e) {}
-    return out;
-}
-
 static NSURL *SDCDownloadFileURL(id download) {
-    for (NSString *name in @[@"completedFileURL", @"fileURL", @"destinationURL", @"url"]) {
-        id url = SDCCall(download, NSSelectorFromString(name));
+    static SEL urlSels[4], pathSels[3];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        urlSels[0] = NSSelectorFromString(@"completedFileURL");
+        urlSels[1] = NSSelectorFromString(@"fileURL");
+        urlSels[2] = NSSelectorFromString(@"destinationURL");
+        urlSels[3] = NSSelectorFromString(@"url");
+        pathSels[0] = NSSelectorFromString(@"fileDownloadPath");
+        pathSels[1] = NSSelectorFromString(@"downloadPath");
+        pathSels[2] = NSSelectorFromString(@"path");
+    });
+    for (int i = 0; i < 4; i++) {
+        id url = SDCCall(download, urlSels[i]);
         if ([url isKindOfClass:[NSURL class]] && [(NSURL *)url isFileURL]) return url;
     }
-    for (NSString *name in @[@"fileDownloadPath", @"downloadPath", @"path"]) {
-        id path = SDCCall(download, NSSelectorFromString(name));
+    for (int i = 0; i < 3; i++) {
+        id path = SDCCall(download, pathSels[i]);
         if ([path isKindOfClass:[NSString class]] && [(NSString *)path length])
             return [NSURL fileURLWithPath:path];
     }
@@ -216,7 +39,11 @@ static NSURL *SDCDownloadFileURL(id download) {
 static void SDCDeleteDownloadFile(id download) {
     @try {
         NSURL *url = SDCDownloadFileURL(download);
-        if (url) SDCDeleteURL(url);
+        if (url) {
+            BOOL scoped = [url startAccessingSecurityScopedResource];
+            [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+            if (scoped) [url stopAccessingSecurityScopedResource];
+        }
         if ([download respondsToSelector:@selector(removeFromDisk)])
             ((BOOL (*)(id, SEL))objc_msgSend)(download, @selector(removeFromDisk));
         if ([download respondsToSelector:@selector(removeDataAndPlaceholderFromDisk)])
@@ -224,7 +51,7 @@ static void SDCDeleteDownloadFile(id download) {
     } @catch (__unused NSException *e) {}
 }
 
-// 不猜ivar名:遍历所有NSArray ivar,元素能给出文件URL的那个就是下载列表
+// 不猜 ivar 名:遍历所有 NSArray ivar,元素能给出文件 URL 的那个就是下载列表
 static NSArray *SDCDownloads(id vc) {
     @try {
         unsigned int count = 0;
@@ -240,55 +67,43 @@ static NSArray *SDCDownloads(id vc) {
         }
         if (ivars) free(ivars);
         if (best) return best;
-        for (NSString *name in @[@"downloads", @"downloadItems", @"items"]) {
-            id arr = SDCCall(vc, NSSelectorFromString(name));
+        static SEL listSels[3];
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            listSels[0] = NSSelectorFromString(@"downloads");
+            listSels[1] = NSSelectorFromString(@"downloadItems");
+            listSels[2] = NSSelectorFromString(@"items");
+        });
+        for (int i = 0; i < 3; i++) {
+            id arr = SDCCall(vc, listSels[i]);
             if ([arr isKindOfClass:[NSArray class]]) return [arr copy];
         }
     } @catch (__unused NSException *e) {}
     return @[];
 }
 
-// 原生清除会清列表并可能重建文件夹:先抓快照,原生执行完再延迟删,避免竞态被重建覆盖
-static NSDictionary *SDCCaptureClear(id vc) {
-    NSArray *downloads = SDCDownloads(vc);
-    NSMutableSet<NSURL *> *folders = [NSMutableSet setWithSet:SDCRealDownloadFolders()];
-    for (id download in downloads) {
-        NSURL *url = SDCDownloadFileURL(download);
-        if (url) [folders addObject:url.URLByDeletingLastPathComponent];
-        for (NSString *name in @[@"bookmarkData", @"destinationBookmarkData", @"fileBookmarkData"]) {
-            NSURL *resolved = SDCResolveBookmark(SDCCall(download, NSSelectorFromString(name)));
-            if (resolved) [folders addObject:resolved.URLByDeletingLastPathComponent];
-        }
-    }
-    NSLog(@"[SDC] capture %lu downloads, folders: %@",
-          (unsigned long)downloads.count, folders);
-    return @{@"downloads": downloads, @"folders": [folders copy]};
+static dispatch_queue_t SDCQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    });
+    return queue;
 }
 
-static void SDCPerformClear(NSDictionary *capture) {
-    NSArray *downloads = capture[@"downloads"];
-    NSSet<NSURL *> *folders = capture[@"folders"];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @try {
-            for (id download in downloads) SDCDeleteDownloadFile(download);
-            for (NSURL *folder in folders) SDCDeleteFolder(folder);
-            SDCScheduleFolderRetries(folders);
-            // 删文件夹本身需父目录权限,Safari沙盒没有,通知SpringBoard侧删
-            CFNotificationCenterPostNotification(
-                CFNotificationCenterGetDarwinNotifyCenter(),
-                CFSTR("com.safaridownloadclear.clearFolders"), NULL, NULL, YES);
-        } @catch (NSException *e) {
-            NSLog(@"[SDC] perform clear exception: %@", e);
-        }
+// 后台删文件,不卡界面
+static void SDCDeleteAllFiles(NSArray *downloads) {
+    if (!downloads.count) return;
+    dispatch_async(SDCQueue(), ^{
+        for (id download in downloads) SDCDeleteDownloadFile(download);
     });
 }
 
-// 清除按钮接管:保存原target/action,先抓快照并执行原清除,再删文件和整个文件夹
+// 清除按钮接管:保存原 target/action,先抓列表,执行原清除,再删全部文件
 static const void *kOrigTarget = &kOrigTarget;
 static const void *kOrigAction = &kOrigAction;
 static void SDCClearTapped(id self, SEL _cmd, id sender) {
-    NSDictionary *capture = SDCCaptureClear(self);
+    NSArray *downloads = SDCDownloads(self);
     id target = objc_getAssociatedObject(self, kOrigTarget);
     NSString *actionName = objc_getAssociatedObject(self, kOrigAction);
     if (target && actionName) {
@@ -296,15 +111,14 @@ static void SDCClearTapped(id self, SEL _cmd, id sender) {
         if ([target respondsToSelector:action])
             ((void (*)(id, SEL, id))objc_msgSend)(target, action, sender);
     }
-    SDCPerformClear(capture);
+    SDCDeleteAllFiles(downloads);
 }
 
 static void (*orig_viewWillAppear)(id, SEL, BOOL);
 static void hook_viewWillAppear(id self, SEL _cmd, BOOL animated) {
     if (orig_viewWillAppear) orig_viewWillAppear(self, _cmd, animated);
     @try {
-        UINavigationItem *item = [(UIViewController *)self navigationItem];
-        UIBarButtonItem *btn = item.rightBarButtonItem;
+        UIBarButtonItem *btn = [(UIViewController *)self navigationItem].rightBarButtonItem;
         if (btn && btn.action != @selector(sdc_clearTapped:)) {
             if (btn.target && btn.action) {
                 objc_setAssociatedObject(self, kOrigTarget, btn.target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -319,12 +133,12 @@ static void hook_viewWillAppear(id self, SEL _cmd, BOOL animated) {
 
 static void (*orig_clearAll)(id, SEL);
 static void hook_clearAll(id self, SEL _cmd) {
-    NSDictionary *capture = SDCCaptureClear(self);
+    NSArray *downloads = SDCDownloads(self);
     if (orig_clearAll) orig_clearAll(self, _cmd);
-    SDCPerformClear(capture);
+    SDCDeleteAllFiles(downloads);
 }
 
-// 正确顺序:tableView, style, indexPath
+// 正确顺序:tableView, style, indexPath(1.0 写反闪退)
 static void (*orig_commit)(id, SEL, id, long long, id);
 static void hook_commit(id self, SEL _cmd, id tableView, long long style, id indexPath) {
     @try {
@@ -333,61 +147,15 @@ static void hook_commit(id self, SEL _cmd, id tableView, long long style, id ind
             NSInteger row = [(NSIndexPath *)indexPath row];
             if (row >= 0 && row < (NSInteger)downloads.count) {
                 id download = downloads[row];
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    SDCDeleteDownloadFile(download);
-                });
+                dispatch_async(SDCQueue(), ^{ SDCDeleteDownloadFile(download); });
             }
         }
     } @catch (__unused NSException *e) {}
     if (orig_commit) orig_commit(self, _cmd, tableView, style, indexPath);
 }
 
-// SpringBoard侧:收到通知后删整个下载文件夹(此处有mobile目录访问权)
-static void SDCSpringBoardClearFolders(void) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        @try {
-            NSSet<NSURL *> *folders = SDCRealDownloadFolders();
-            NSLog(@"[SDC] springboard delete folders: %@", folders);
-            for (NSURL *folder in folders) SDCDeleteFolder(folder);
-            SDCScheduleFolderRetries(folders);
-            // 文件夹被FileProvider重建时再补删两轮
-            for (NSNumber *delay in @[@15.0, @30.0]) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)),
-                               dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    NSFileManager *fm = [NSFileManager defaultManager];
-                    for (NSURL *folder in folders) {
-                        BOOL isDir = NO;
-                        if (![fm fileExistsAtPath:folder.path isDirectory:&isDir] || !isDir) continue;
-                        NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:folder.path error:nil];
-                        BOOL onlyJunk = YES;
-                        for (NSString *name in names ?: @[])
-                            if (!SDCIsJunkName(name)) { onlyJunk = NO; break; }
-                        if (onlyJunk) SDCDeleteFolder(folder);
-                    }
-                });
-            }
-        } @catch (NSException *e) {
-            NSLog(@"[SDC] springboard clear exception: %@", e);
-        }
-    });
-}
-
-static void SDCDarwinCallback(CFNotificationCenterRef center, void *observer,
-                              CFNotificationName name, const void *object,
-                              CFDictionaryRef userInfo) {
-    SDCSpringBoardClearFolders();
-}
-
 __attribute__((constructor)) static void SDCInit(void) {
     @autoreleasepool {
-        NSString *bundleID = [NSBundle mainBundle].bundleIdentifier;
-        if ([bundleID isEqualToString:@"com.apple.springboard"]) {
-            CFNotificationCenterAddObserver(
-                CFNotificationCenterGetDarwinNotifyCenter(), NULL, SDCDarwinCallback,
-                CFSTR("com.safaridownloadclear.clearFolders"), NULL,
-                CFNotificationSuspensionBehaviorDeliverImmediately);
-            return;
-        }
         Class cls = NSClassFromString(@"DownloadsViewController");
         if (!cls) return;
         class_addMethod(cls, @selector(sdc_clearTapped:), (IMP)SDCClearTapped, "v@:@");
